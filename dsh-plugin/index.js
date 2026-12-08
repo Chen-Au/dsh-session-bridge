@@ -59,7 +59,7 @@ try {
 export const name = 'session-bridge'
 export const inject = ['tools', 'systemPrompt', 'agents']
 
-const VERSION = '4.3.6'
+const VERSION = '4.3.7'
 const BOARD_FILE = 'board.jsonl'
 const GROUPS_FILE = 'groups.json'
 const DELIVERIES_FILE = 'deliveries.jsonl'
@@ -1461,7 +1461,7 @@ function formatAmbientPrompt(ambient) {
     lines.push('待审批：' + ambient.pending.approvals.slice(0, 2).map((item) => (item.title || item.id) + '（' + item.id + '）').join('、'))
   }
   if (ambient.resource && ambient.resource.available && ambient.resource.owner && !ambient.resource.heldByMe) {
-    lines.push('资源：桌面被其他会话占用，先等待，不要抢')
+    lines.push('资源：桌面被 ' + (ambient.resource.ownerName || shortSid(ambient.resource.owner) || '其他会话') + ' 占用（剩余 ' + Math.max(1, Math.round((ambient.resource.ttlMs || 0) / 1000)) + 's），先等待，不要抢')
   }
   if (!lines.length) return ''
   lines.push('规则：跨会话问题先走星桥（session_ask / group_recruit / task_transfer / council_vote）；不要开子代理硬扛，不要先问用户。')
@@ -3494,7 +3494,9 @@ const inboxAckStore = createInboxAckStore(boardDir)
     const inboxAcksNow = (() => { try { return inboxAckStore.read().acks || {} } catch { return {} } })()
     const panelAcked = new Set(Object.keys(inboxAcksNow.panel || {}))
     const inboxNow = buildInbox({ approvals: approvalsNow, requests: activeEntriesForState.filter((entry) => entry && entry.kind === 'request'), taskLines, pendingAsks: pendingAsksNow, completionNotices }, { now: Date.now(), groupNames, sessionById: new Map(sessions.map((session) => [session.id, session])), ackedIds: panelAcked })
-    const computerResource = (() => { try { const base = path.join(process.env.LOCALAPPDATA || '', 'dsh-computer-use', 'lease'); const leaseFile = path.join(base, 'desktop-lease.json'); if (!fs.existsSync(leaseFile)) return { ok: true, available: false } ; const lease = JSON.parse(fs.readFileSync(leaseFile, 'utf8')); const owner = String(lease.owner || ''); const progress = owner ? officeProgressOf(owner) : null; return { ok: true, available: true, lease: { owner, label: lease.label || '', expiresAt: Number(lease.expires_at_ms || 0), ttlMs: Math.max(0, Number(lease.expires_at_ms || 0) - Date.now()) }, priority: progress ? progress.privileges.priorityRouting * 10000 + (progress.merit || 0) : 0, office: progress ? progress.office : '' } } catch { return { ok: false, available: false } } })()
+    // 租约判定必须带过期时间：引擎把过期租约当空闲（cu_lease._is_free），但文件会留在磁盘上；
+    // 只要「文件存在」就报占用，会让 chip / 提示词永远显示被占用（11/19 崩掉会话的租约卡到 12/03）。
+    const computerResource = (() => { try { const base = path.join(process.env.LOCALAPPDATA || '', 'dsh-computer-use', 'lease'); const leaseFile = path.join(base, 'desktop-lease.json'); if (!fs.existsSync(leaseFile)) return { ok: true, available: false } ; const lease = JSON.parse(fs.readFileSync(leaseFile, 'utf8')); const owner = String(lease.owner || ''); const expiresAt = Number(lease.expires_at_ms || 0); const remaining = expiresAt - Date.now(); if (!owner || !Number.isFinite(remaining) || remaining <= 0) return { ok: true, available: false, stale: true } ; const progress = officeProgressOf(owner); return { ok: true, available: true, lease: { owner, label: lease.label || '', expiresAt, ttlMs: Math.max(0, remaining) }, priority: progress ? progress.privileges.priorityRouting * 10000 + (progress.merit || 0) : 0, office: progress ? progress.office : '' } } catch { return { ok: false, available: false } } })()
     const commandCenter = { schemaVersion: '4.1.0', attentionCount: inboxNow.attentionCount, inboxCount: inboxNow.total, activeTasks: taskLines.filter((line) => ['active', 'waiting', 'stalled'].includes(line.lineStatus)).length, council: councilStore.read(), computer: computerResource }
     try {
       const councilNow = councilStore.read()
@@ -13240,6 +13242,7 @@ const inboxAckStore = createInboxAckStore(boardDir)
   // ---------------------------------------------------------------- 维护者 / 健康巡检
   const healthFile = path.join(boardDir, 'health.json')
   let lastHealthAlertAt = 0
+  let lastHealthAlertKey = ''
   const taskRetryAt = new Map()
   const runHealthCheck = async (options = {}) => {
     const issues = []
@@ -13345,7 +13348,11 @@ const inboxAckStore = createInboxAckStore(boardDir)
         const workspaces = registry && typeof registry.list === 'function' ? registry.list() : []
         for (const workspace of workspaces) {
           if (workspace.path && !fs.existsSync(workspace.path)) {
-            issues.push('工作区目录缺失：' + workspace.title + '（' + workspace.path + '）')
+            // 外接盘（如 D: 移动硬盘）被安全弹出/未连接时，目录必然缺失；区分「盘不在」和「目录被删」，
+            // 前者补一句可操作的提示，避免值班反复排查一个只能插拔解决的状态。
+            let driveGone = false
+            try { const root = path.parse(workspace.path).root; driveGone = Boolean(root) && !fs.existsSync(root) } catch { driveGone = false }
+            issues.push('工作区目录缺失：' + workspace.title + '（' + workspace.path + '）' + (driveGone ? '；所在盘未挂载（外接盘可能已弹出/未连接，插回后自动恢复）' : ''))
           }
         }
       } catch {
@@ -13473,8 +13480,12 @@ const inboxAckStore = createInboxAckStore(boardDir)
       } catch {
         /* ignore */
       }
-      if (issues.length && options.alert !== false && maintainerId && Date.now() - lastHealthAlertAt > 30 * 60 * 1000) {
+      // 同一批问题不反复唤醒值班：问题集变化 → 30 分钟节流内可再报；问题集不变 → 6 小时才提醒一次。
+      const alertKey = issues.slice().sort().join('|')
+      const alertIntervalMs = alertKey === lastHealthAlertKey ? 6 * 60 * 60 * 1000 : 30 * 60 * 1000
+      if (issues.length && options.alert !== false && maintainerId && Date.now() - lastHealthAlertAt > alertIntervalMs) {
         lastHealthAlertAt = Date.now()
+        lastHealthAlertKey = alertKey
         try {
           await ensureSessionLive(maintainerId)
           const message = [
@@ -13488,6 +13499,7 @@ const inboxAckStore = createInboxAckStore(boardDir)
           /* ignore */
         }
       }
+      if (!issues.length) lastHealthAlertKey = ''
       return report
     } catch (error) {
       logger.warn('健康巡检失败：' + (error && error.message ? error.message : error))

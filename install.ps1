@@ -376,9 +376,18 @@ function Test-PatchText([string]$PatchText, [string]$ExpectId, [string]$ExpectNa
         $utf8 = [System.Text.UTF8Encoding]::new($false)
         [System.IO.File]::WriteAllText($tmpPatch, $PatchText, $utf8)
         [System.IO.File]::WriteAllText($tmpScript, $script:ValidatorSource, $utf8)
-        $output = & $Node $tmpScript $Yaml $tmpPatch $ExpectId $ExpectName 2>&1
+        # node 可能是 Electron 的 node.cmd 包装（ELECTRON_RUN_AS_NODE），启动时会在 stderr 打一条无害的 crashpad 报错；
+        # 本脚本 $ErrorActionPreference=Stop 时，PS 5.1 会把原生命令的 stderr 当成终止错误，故临时改为 Continue 并合并输出。
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = & $Node $tmpScript $Yaml $tmpPatch $ExpectId $ExpectName 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         $code = $LASTEXITCODE
-        $text = ($output | Out-String).Trim()
+        $lines = @($raw | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ } } | Where-Object { $_ -notmatch 'crashpad|ERROR:third_party' })
+        $text = ($lines -join "`n").Trim()
         if ($code -ne 0) { return @{ Ok = $false; Message = $text } }
         return @{ Ok = $true; Message = $text }
     } finally {
